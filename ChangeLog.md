@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Options > General > Graphics selects the graphics backend for the next start (DirectX 12 by default, Vulkan or OpenGL) and shows the GPU and backend currently in use. If the chosen backend cannot start, the setting falls back to the default and the next start says so.
+- Options > General > Graphics also selects the GPU preference for the next start — system default, power saving or high performance — with a hint to use the GPU the display is connected to.
+
+### Changed
+- Windows: the default graphics backend is now DirectX 12 (previously Vulkan, wgpu's default pick).
+- The default GPU preference is now the system default adapter, i.e. the GPU driving the display; previously high performance, the discrete GPU on dual-GPU laptops.
+
+### 繁體中文
+
+#### 新增
+- 「選項 > 一般 > 圖形」可選擇下次啟動的圖形後端（預設 DirectX 12，另可選 Vulkan 或 OpenGL），並顯示目前使用的 GPU 與後端；所選後端無法啟動時會自動改回預設，並在下次啟動時提示。
+- 「選項 > 一般 > 圖形」亦可選擇下次啟動的 GPU 偏好——跟隨系統、省電或高效能，並附上「建議使用接顯示器的顯示卡」的提示。
+
+#### 變更
+- Windows 的預設圖形後端改為 DirectX 12（原本是 Vulkan，即 wgpu 的預設選擇）。
+- 預設 GPU 偏好改為系統預設顯示卡（即驅動顯示器的那塊 GPU）；原本是高效能，即雙顯示卡筆記型電腦上的獨立顯示卡。
+
 ## [0.6.12] - 2026-12-03
 
 ### Added

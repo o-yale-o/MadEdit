@@ -260,6 +260,27 @@ pub struct App {
     compare: Option<Box<compare::CompareView>>,
     /// A comparison of large files running in the background.
     compare_job: Option<compare::CompareJob>,
+    /// Diagnostics flight recorder: time of the previous frame (frame-gap detection)
+    last_frame: Option<std::time::Instant>,
+    /// Diagnostics flight recorder: time of the last heartbeat (every 5s while running)
+    last_heartbeat: Option<std::time::Instant>,
+    /// Graphics adapter the app is running on, shown in Options > Graphics.
+    gpu: Option<GpuInfo>,
+}
+
+/// Graphics adapter the app is running on, shown in Options > Graphics.
+#[derive(Debug, Clone)]
+pub struct GpuInfo {
+    pub name: String,
+    pub device_type: String,
+    pub backend: String,
+}
+
+/// Reads the pending graphics-backend fallback notice and returns the backend name it
+/// records. Returns `None` when there is no directory or no (non-empty) notice; reading
+/// consumes the notice file so the next start stays silent.
+fn fallback_notice(dir: Option<&std::path::Path>) -> Option<String> {
+    crate::graphics::take_startup_notice(dir?)
 }
 
 impl App {
@@ -288,6 +309,51 @@ impl App {
     ) -> Self {
         #[cfg(target_os = "macos")]
         crate::macos::attach_context(&cc.egui_ctx);
+        // Diagnostics flight recorder: route wgpu uncaptured errors to the probe log
+        // instead of the default panic (which silently takes the window down with exit
+        // code 101 and nothing to investigate afterwards). At most 20 entries so an
+        // error storm cannot flood the log; test builds never record
+        // (`probe::enabled()` is false). Device loss bypasses the uncaptured-error
+        // handler and would otherwise leave no trace at all, so it gets its own
+        // callback (wgpu 30: `set_device_lost_callback(impl Fn(DeviceLostReason, String))`).
+        if crate::probe::enabled()
+            && let Some(render_state) = &cc.wgpu_render_state
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static WGPU_ERRORS_RECORDED: AtomicUsize = AtomicUsize::new(0);
+            const MAX_WGPU_ERRORS: usize = 20;
+            render_state
+                .device
+                .on_uncaptured_error(std::sync::Arc::new(move |err| {
+                    if WGPU_ERRORS_RECORDED.fetch_add(1, Ordering::Relaxed) < MAX_WGPU_ERRORS {
+                        crate::probe::record(format!("WGPU_ERROR {err}"));
+                    }
+                }));
+            render_state
+                .device
+                .set_device_lost_callback(|reason, message| {
+                    crate::probe::record(format!(
+                        "DEVICE_LOST reason={reason:?} message={message}"
+                    ));
+                });
+        }
+        // Remember which adapter the app is running on so Options > Graphics can show it;
+        // headless test environments have no render state and keep it unset.
+        let gpu = cc.wgpu_render_state.as_ref().map(|render_state| {
+            let info = render_state.adapter.get_info();
+            crate::probe::record(format!(
+                "ADAPTER {}",
+                eframe::egui_wgpu::adapter_info_summary(&info)
+            ));
+            GpuInfo {
+                name: info.name.clone(),
+                device_type: format!("{:?}", info.device_type),
+                backend: match crate::graphics::backend_label(info.backend) {
+                    Some(label) => label.to_owned(),
+                    None => format!("{:?}", info.backend),
+                },
+            }
+        });
         let auto_reload_was_on = settings.auto_reload_external;
         // 「執行輸出」面板沿用上次結束時的顯示狀態（檢視 → 運行輸出）。
         let mut runner = runner::ScriptRunner::default();
@@ -363,6 +429,9 @@ impl App {
             preview: None,
             compare: None,
             compare_job: None,
+            last_frame: None,
+            last_heartbeat: None,
+            gpu,
         };
         app.load_icons(&cc.egui_ctx);
         app.rebuild_bindings();
@@ -411,6 +480,22 @@ impl App {
             } else {
                 app.set_status(text);
             }
+        }
+        // Tell the user when the previous start with a non-default backend failed and was
+        // reset to the default (main.rs writes the notice before exiting). This must run
+        // AFTER session restore and command-line files open: every successful open sets
+        // the "opened file" status message and would overwrite the notice, which its
+        // one-shot read also removes.
+        let notice_dir = crate::core::settings::Settings::path()
+            .and_then(|p| p.parent().map(std::path::PathBuf::from));
+        if let Some(name) = fallback_notice(notice_dir.as_deref()) {
+            let msg = app.tf(
+                "opt.graphics_fallback",
+                "上次以「{q}」後端啟動失敗，已重設為預設後端。",
+                None,
+                Some(&name),
+            );
+            app.set_status(msg);
         }
         app
     }
@@ -913,11 +998,23 @@ impl App {
         }
         if dirty.is_empty() {
             if exit {
-                self.allow_close = true;
+                self.confirm_close();
             }
         } else {
             self.confirm = Some(Confirm::Close { ids: dirty, exit });
         }
+    }
+
+    /// The user confirmed quitting (no dirty tabs, or every save confirmation passed):
+    /// record this close path, then allow the window to close. Reached from three
+    /// places: `request_close`'s clean path and the two close flows in `dialogs`.
+    fn confirm_close(&mut self) {
+        crate::probe::record(format!(
+            "CLOSE_CONFIRMED running={} {}",
+            self.runner.running,
+            self.runner.summary()
+        ));
+        self.allow_close = true;
     }
 
     fn close_now(&mut self, id: u64) {
@@ -2448,6 +2545,39 @@ fn apply_theme_colors(visuals: &mut egui::Visuals, colors: &ThemeColors) {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Diagnostics flight recorder: while a script is running, record frame gaps over
+        // 2s (a clue to what stalls the UI) and a heartbeat every 5s (to correlate the
+        // vanished window with how far the script got). When idle eframe does not
+        // produce frames anyway, so a long gap there is meaningless.
+        let now = std::time::Instant::now();
+        if crate::probe::enabled() {
+            if self.runner.running {
+                if let Some(last) = self.last_frame {
+                    let gap = now.duration_since(last);
+                    if gap.as_secs_f64() >= 2.0 {
+                        crate::probe::record(format!("FRAME_GAP {}", gap.as_millis()));
+                    }
+                }
+            }
+            if self.runner.running
+                && self
+                    .last_heartbeat
+                    .map_or(true, |t| now.duration_since(t).as_secs_f64() >= 5.0)
+            {
+                let elapsed = self
+                    .runner
+                    .started
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or_default();
+                crate::probe::record(format!(
+                    "HEARTBEAT elapsed={elapsed:.3} lines={} text_bytes={}",
+                    self.runner.lines.len(),
+                    self.runner.text.len()
+                ));
+                self.last_heartbeat = Some(now);
+            }
+        }
+        self.last_frame = Some(now);
         // 最小化時 eframe 不呼叫 ui；開檔與還原必須在仍會執行的 logic 處理。
         let requests = self
             .instance
@@ -2519,6 +2649,7 @@ impl eframe::App for App {
         // 關閉視窗：有未存檔修改時先詢問
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::probe::record(format!("CLOSE_REQUESTED running={}", self.runner.running));
             let ids = self.tabs.iter().map(|t| t.doc.id).collect();
             self.request_close(ids, true);
         }
@@ -2789,6 +2920,15 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // Diagnostics flight recorder: eframe calls on_exit on its normal teardown path
+        // (and with `run_and_return` on, even an eframe error unwinds through it before
+        // `run_native` returns Err). Seeing ON_EXIT here means the app went through a
+        // graceful shutdown, not a panic.
+        crate::probe::record(format!(
+            "ON_EXIT running={} {}",
+            self.runner.running,
+            self.runner.summary()
+        ));
         self.fif.stop_worker();
         self.save_session();
     }
@@ -3038,5 +3178,27 @@ fn neighbor_offset(
         -(tabs[source].1.width() + (tabs[index].1.left() - tabs[index - 1].1.right()))
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::settings::GraphicsBackend;
+
+    #[test]
+    fn test_fallback_notice_reads_consumes_and_skips_empty() {
+        let dir = crate::test_support::TempDir::new("graphics-notice");
+        // No settings directory and no notice file: no message.
+        assert_eq!(fallback_notice(None), None);
+        assert_eq!(fallback_notice(Some(dir.path())), None);
+        crate::graphics::write_startup_notice(dir.path(), GraphicsBackend::Vulkan);
+        // The notice carries the backend name shown to the user.
+        assert_eq!(fallback_notice(Some(dir.path())).as_deref(), Some("Vulkan"));
+        // Reading consumed the notice: the next start shows nothing.
+        assert_eq!(fallback_notice(Some(dir.path())), None);
+        // An empty notice file counts as no notice.
+        std::fs::write(dir.path().join(crate::graphics::NOTICE_FILE), "").unwrap();
+        assert_eq!(fallback_notice(Some(dir.path())), None);
     }
 }

@@ -1588,6 +1588,94 @@ fn test_options_choice_wins_over_later_toolbar_change() {
     assert!(!App::is_dark(&h.ctx));
 }
 
+// macOS only offers DirectX 12, so the Vulkan radio button does not exist there.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn test_options_graphics_backend_selects_and_applies_on_ok() {
+    use crate::core::settings::GraphicsBackend;
+    use eframe::egui::accesskit::Role;
+    let mut h = harness();
+    h.state_mut().pending.push(C::Options);
+    h.run_steps(3);
+    // Pick Vulkan inside the dialog; the choice only lands in settings on OK.
+    h.get_by_role_and_label(Role::RadioButton, "Vulkan").click();
+    h.run_steps(3);
+    // Until OK the draft has not been applied to the settings.
+    assert_eq!(
+        h.state_mut().settings.graphics_backend,
+        GraphicsBackend::DirectX
+    );
+    h.get_by_label("確定").click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state_mut().settings.graphics_backend,
+        GraphicsBackend::Vulkan
+    );
+    // Switching back to the default must work the same way.
+    h.state_mut().pending.push(C::Options);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "DirectX 12（預設）")
+        .click();
+    h.run_steps(3);
+    h.get_by_label("確定").click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state_mut().settings.graphics_backend,
+        GraphicsBackend::DirectX
+    );
+}
+
+#[test]
+fn test_options_graphics_shows_gpu_or_unknown() {
+    use super::GpuInfo;
+    let mut h = harness();
+    h.state_mut().gpu = Some(GpuInfo {
+        name: "Intel(R) UHD Graphics".into(),
+        device_type: "IntegratedGpu".into(),
+        backend: "Dx12".into(),
+    });
+    h.state_mut().pending.push(C::Options);
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Intel(R) UHD Graphics").is_some());
+    h.get_by_label("取消").click();
+    h.run_steps(3);
+    // Without adapter info (headless start) the dialog says it is unavailable.
+    h.state_mut().gpu = None;
+    h.state_mut().pending.push(C::Options);
+    h.run_steps(3);
+    // The GPU line is one label ("GPU: ..."), so match a fragment of it.
+    assert!(h.query_by_label_contains("（無法取得）").is_some());
+}
+
+#[test]
+fn test_options_gpu_preference_selects_and_applies_on_ok() {
+    use crate::core::settings::GpuPreference;
+    use eframe::egui::accesskit::Role;
+    let mut h = harness();
+    h.state_mut().pending.push(C::Options);
+    h.run_steps(3);
+    // Pick power saving inside the dialog; the choice only lands in settings on OK.
+    h.get_by_role_and_label(Role::RadioButton, "省電").click();
+    h.run_steps(3);
+    // Until OK the draft has not been applied to the settings.
+    assert_eq!(h.state_mut().settings.gpu_preference, GpuPreference::System);
+    h.get_by_label("確定").click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state_mut().settings.gpu_preference,
+        GpuPreference::PowerSaving
+    );
+    // Switching back to the default must work the same way.
+    h.state_mut().pending.push(C::Options);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::RadioButton, "跟隨系統（預設）")
+        .click();
+    h.run_steps(3);
+    h.get_by_label("確定").click();
+    h.run_steps(3);
+    assert_eq!(h.state_mut().settings.gpu_preference, GpuPreference::System);
+}
+
 #[test]
 fn test_paste_event_inserts_text() {
     let mut h = harness();

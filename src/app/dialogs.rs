@@ -11,8 +11,9 @@ use crate::core::document::EditKind;
 use crate::core::encoding::{self, ALL_ENCODINGS};
 use crate::core::model::EditMode;
 use crate::core::settings::{
-    DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_FONT_SIZE, OpenViewMode, PrintOptions, Settings,
-    SortOptions, ThemeChoice, ThemeColors, UiLanguage, WidthOptions, theme_presets,
+    DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_FONT_SIZE, GpuPreference, GraphicsBackend, OpenViewMode,
+    PrintOptions, Settings, SortOptions, ThemeChoice, ThemeColors, UiLanguage, WidthOptions,
+    theme_presets,
 };
 use crate::core::spell;
 use crate::core::syntax;
@@ -2525,6 +2526,34 @@ impl App {
                                 });
                             }
                         });
+                        form::section(ui, self.t("opt.sec.graphics", "圖形"), |s| {
+                            #[cfg(target_os = "macos")]
+                            let backends = [(GraphicsBackend::DirectX, self.t("opt.backend_directx", "DirectX 12（預設）"))];
+                            #[cfg(not(target_os = "macos"))]
+                            let backends = [
+                                (GraphicsBackend::DirectX, self.t("opt.backend_directx", "DirectX 12（預設）")),
+                                (GraphicsBackend::Vulkan, self.t("opt.backend_vulkan", "Vulkan")),
+                                (GraphicsBackend::OpenGL, self.t("opt.backend_opengl", "OpenGL")),
+                            ];
+                            s.row(self.t("opt.graphics_backend", "圖形後端："), |ui| {
+                                form::segmented(ui, &mut draft.graphics_backend, &backends)
+                            });
+                            let prefs = [
+                                (GpuPreference::System, self.t("opt.gpu_pref_system", "跟隨系統（預設）")),
+                                (GpuPreference::PowerSaving, self.t("opt.gpu_pref_saving", "省電")),
+                                (GpuPreference::HighPerformance, self.t("opt.gpu_pref_high", "高效能")),
+                            ];
+                            s.row(self.t("opt.gpu_preference", "GPU 偏好："), |ui| {
+                                form::segmented(ui, &mut draft.gpu_preference, &prefs)
+                            });
+                            let gpu = match &self.gpu {
+                                Some(g) => format!("{} ({}) - {}", g.name, g.device_type, g.backend),
+                                None => self.t("opt.gpu_unknown", "（無法取得）").to_owned(),
+                            };
+                            s.note(&self.tf("opt.gpu_current", "目前 GPU：{q}", None, Some(&gpu)));
+                            s.note(self.t("opt.gpu_hint", "建議使用連接顯示器的顯示卡；雙顯示卡筆記型電腦通常選「跟隨系統」或「省電」。"));
+                            s.note(self.t("opt.graphics_restart", "變更圖形後端或 GPU 偏好後，重新啟動程式才會生效。"));
+                        });
                         form::section(ui, self.t("opt.sec.open", "開啟檔案"), |s| {
                             s.row(self.t("opt.default_enc", "預設編碼："), |ui| encoding_combo(ui, "def-enc", &mut draft.default_encoding));
                             s.row(self.t("opt.fallback_enc", "備援編碼（非 UTF-8 時）："), |ui| encoding_combo(ui, "fallback-enc", &mut draft.fallback_encoding));
@@ -2843,7 +2872,7 @@ impl App {
                         })
                     };
                     if rest_empty_and_exit(&self.confirm, *exit) {
-                        self.allow_close = true;
+                        self.confirm_close();
                     }
                     return;
                 };
@@ -3173,7 +3202,7 @@ impl App {
         let rest: Vec<u64> = ids[1..].to_vec();
         if rest.is_empty() {
             if exit {
-                self.allow_close = true;
+                self.confirm_close();
             }
         } else {
             self.confirm = Some(Confirm::Close { ids: rest, exit });

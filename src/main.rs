@@ -9,12 +9,35 @@ mod single_instance;
 #[cfg(test)]
 mod test_support;
 
+mod graphics;
+mod probe;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // First entry of the diagnostics flight recorder: proves the app reached main
+    // (if the window disappears even earlier, the log makes that distinguishable).
+    // The append-only log is rotated here so it cannot grow without bound.
+    probe::rotate_at_start(2 * 1024 * 1024);
+    probe::record(format!("START v{}", env!("CARGO_PKG_VERSION")));
+    // Crash black box: a Rust panic unwinds to exit code 101 without any WER or event
+    // log entry — the window just vanishes with nothing to investigate afterwards.
+    // Route the panic message, thread and backtrace into madedit-probe.log in the
+    // settings directory while keeping the default stderr output; writing is
+    // best-effort so the hook itself cannot fail twice.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        probe::record(format!(
+            "PANIC thread={:?} id={:?}: {info}\n{}",
+            std::thread::current().name(),
+            std::thread::current().id(),
+            std::backtrace::Backtrace::force_capture()
+        ));
+        default_hook(info);
+    }));
     #[cfg(target_os = "macos")]
     macos::install();
     // 命令列：MadEdit [檔案...] [--screenshot <輸出.png>]（截圖供自動化測試使用）
@@ -48,9 +71,10 @@ fn main() -> eframe::Result {
         None
     };
 
-    let size = core::settings::Settings::load()
-        .window_size
-        .unwrap_or((1200.0, 780.0));
+    let settings = core::settings::Settings::load();
+    let size = settings.window_size.unwrap_or((1200.0, 780.0));
+    let backend = settings.graphics_backend;
+    let gpu_pref = settings.gpu_preference;
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MadEdit")
         .with_inner_size([size.0.max(400.0), size.1.max(300.0)])
@@ -75,6 +99,8 @@ fn main() -> eframe::Result {
     // 舊版 Mesa 軟體繪製（如 Ubuntu 20.04 的 llvmpipe）達不到時會直接啟動失敗。
     // 這裡把要求值壓到顯示卡實際支援的範圍內；編輯器只畫 2D 介面，用不到那麼多。
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = graphics::backends_for(backend);
+        setup.power_preference = graphics::power_preference_for(gpu_pref);
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base(adapter);
@@ -82,7 +108,17 @@ fn main() -> eframe::Result {
             desc
         });
     }
-    eframe::run_native(
+    // Diagnostics: which backend and GPU preference the settings asked for and whether
+    // wgpu's own environment variables override them (then a startup failure cannot be
+    // blamed on the settings).
+    probe::record(format!(
+        "BACKEND setting={} gpu_preference={} env_backend_override={:?} env_power_pref_override={:?}",
+        backend.display_name(),
+        gpu_pref.display_name(),
+        eframe::egui_wgpu::wgpu::Backends::from_env(),
+        eframe::egui_wgpu::wgpu::PowerPreference::from_env()
+    ));
+    let result = eframe::run_native(
         "MadEdit",
         options,
         Box::new(|cc| {
@@ -93,7 +129,38 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    // With this project's configuration `run_and_return` defaults to true, so an eframe
+    // error (e.g. graphics-layer init/presentation failure) surfaces here as an Err
+    // return (exit code 1) rather than an internal exit(0); record it so the exit path
+    // is identifiable afterwards.
+    if let Err(err) = &result {
+        probe::record(format!("NATIVE_EXIT error={err:?}"));
+        // A non-default backend that cannot start must not brick the program: restore the
+        // default and tell the user on the next start. `WGPU_BACKEND` overriding the
+        // setting (or the default itself failing) is not blamed on the setting.
+        if matches!(err, eframe::Error::Wgpu(_))
+            && eframe::egui_wgpu::wgpu::Backends::from_env().is_none()
+            && backend != core::settings::GraphicsBackend::DirectX
+        {
+            if let Some(dir) = core::settings::Settings::path()
+                .and_then(|p| p.parent().map(std::path::PathBuf::from))
+            {
+                graphics::write_startup_notice(&dir, backend);
+            }
+            // Reload instead of reusing the startup snapshot: `on_exit` has already saved
+            // this session's windows, history and geometry, and saving the snapshot would
+            // roll them back. Only the backend field is rewritten.
+            let mut fixed = core::settings::Settings::load();
+            fixed.graphics_backend = core::settings::GraphicsBackend::DirectX;
+            let _ = fixed.save();
+            probe::record(format!(
+                "BACKEND_FALLBACK from={} to=DirectX 12",
+                backend.display_name()
+            ));
+        }
+    }
+    result
 }
 
 #[cfg(test)]
