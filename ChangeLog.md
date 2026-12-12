@@ -11,12 +11,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Example custom syntaxes for Visual Basic (VB6, VBA, VBScript, VB.NET) and ASP.NET Web Forms pages (`.aspx`, `.ascx`, `.master`, `.asax`, with C# or VB server code) in `examples/syntaxes/`, with an English and Traditional Chinese guide to installing them and writing your own. They are not bundled: copy them into the `syntaxes` folder beside `settings.json` to use them.
 - The Run Script output panel supports a small one-line protocol that lets a script prefill its bottom input row. When a script prints a whole line starting with `MADEDIT-INPUT:` to standard output, that line is not displayed; the text after the prefix is put into the input row, so the user edits the prefilled parameters and presses Enter. The protocol is interpreter-agnostic — anything that can print one line works (PowerShell, Python, batch, Lua, Squirrel, Node.js). A prefill never replaces text the user has typed, and each submitted line allows the script's next prompt to be prefilled again.
 
+### Fixed
+
+- Script output is now read while the window is minimized, occluded or the screen is locked, so a long-running script is no longer held up by a full output pipe; script output polling no longer runs on a fixed 16 ms timer — the reader threads wake the UI when output arrives, and a slow keep-alive runs while a script is running.
+
 ### 繁體中文
 
 #### 新增
 
 - `examples/syntaxes/` 新增 Visual Basic（VB6、VBA、VBScript、VB.NET）與 ASP.NET Web Forms 網頁（`.aspx`、`.ascx`、`.master`、`.asax`，伺服器端程式碼為 C# 或 VB）的自訂語法範例，並附英文與繁體中文說明，介紹安裝方式與如何自行撰寫。這些語法沒有內建，複製到 `settings.json` 旁的 `syntaxes` 資料夾即可使用。
 - 「執行輸出」面板支援單行協定，讓腳本主動提供輸入行的預填內容：腳本向標準輸出印出以 `MADEDIT-INPUT:` 開頭的整行文字時，該行不會顯示，冒號後的內容會填入底部輸入行，使用者修改預填的參數後按 Enter 即可。協定與直譯器無關——任何能輸出一行文字的腳本都能用（PowerShell、Python、批次檔、Lua、Squirrel、Node.js）。預填不會覆蓋使用者已輸入的文字；每送出一行，腳本的下一個提示就能再次預填。
+
+#### 修正
+
+- 視窗最小化、被遮蔽或螢幕鎖定期間仍會持續讀取腳本輸出，長時間執行的腳本不再因輸出管道塞滿而停住；腳本輸出輪詢不再以固定 16 毫秒計時器空轉，改由讀取執行緒在有新輸出時喚醒介面，並在腳本執行期間以低頻率重繪維持喚醒。
 
 ## [0.6.13] - 2026-12-08
 
